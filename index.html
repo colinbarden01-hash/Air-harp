@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Air Harp">
+<title>Air Harp</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;-webkit-user-select:none;user-select:none}
+html,body{height:100%;overflow:hidden;background:#000;color:#fff;font:16px -apple-system,system-ui,sans-serif;touch-action:none}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover;transform:scaleX(-1)}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:20px;padding:32px;background:#1a1220}
+h1{font:400 56px Georgia,serif}
+p{line-height:1.5;color:#d9cfe0;max-width:30ch}
+button{font:600 17px -apple-system,system-ui,sans-serif;border:0;border-radius:99px;padding:14px 24px;background:#fff;color:#1a1220}
+#bar{position:fixed;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));display:none;gap:8px}
+#bar button{background:#0007;color:#fff;padding:10px 18px}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="start">
+  <h1>Air Harp</h1>
+  <p>Prop your phone up and show both hands. Pinch both hands close together, pull them apart, then let go to leave a string. Flick a fingertip through it to play.</p>
+  <p>Longer strings play lower notes.</p>
+  <button id="go">Start camera</button>
+  <p id="msg"></p>
+</div>
+<div id="bar"><button id="undo">Undo</button><button id="clear">Clear</button></div>
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('v'), cv = $('c'), g = cv.getContext('2d');
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const NOTES = [['D3',50],['F3',53],['G3',55],['Bb3',58],['C4',60],['D4',62],['F4',65],['G4',67],['Bb4',70],['C5',72],['D5',74]];
+const BONES = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+let W, H, ac, out, detector, hands = [], strings = [], sparks = [], draft = null, lastT = -1;
+const buffers = {};
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+
+function resize(){
+  W = innerWidth; H = innerHeight;
+  const r = Math.min(devicePixelRatio, 2);
+  cv.width = W*r; cv.height = H*r; g.setTransform(r,0,0,r,0,0);
+}
+addEventListener('resize', resize); resize();
+
+function initAudio(){
+  if (navigator.audioSession) navigator.audioSession.type = 'playback'; // play even on silent mode
+  ac = new (window.AudioContext || window.webkitAudioContext)();
+  ac.resume();
+  out = ac.createDynamicsCompressor(); out.connect(ac.destination);
+  const echo = ac.createDelay(), fb = ac.createGain();
+  echo.delayTime.value = .23; fb.gain.value = .28;
+  out.input = ac.createGain();
+  out.input.connect(out); out.input.connect(echo);
+  echo.connect(fb); fb.connect(echo); fb.connect(out);
+}
+
+// Karplus-Strong plucked string
+function pluckBuffer(midi){
+  if (buffers[midi]) return buffers[midi];
+  const sr = ac.sampleRate, n = Math.round(sr / (440 * 2**((midi-69)/12)));
+  const buf = ac.createBuffer(1, sr*2.5, sr), d = buf.getChannelData(0);
+  let prev = 0;
+  for (let i = 0; i < n; i++) d[i] = prev = (prev + Math.random()*2-1) / 2;
+  for (let i = n; i < d.length; i++) d[i] = .498 * (d[i-n] + d[i-n+1 < i ? i-n+1 : i-n]);
+  return buffers[midi] = buf;
+}
+
+function pluck(s, at){
+  const now = performance.now();
+  if (now - s.hit < 180) return;
+  s.hit = now; s.amp = 14;
+  const src = ac.createBufferSource(), vol = ac.createGain();
+  src.buffer = pluckBuffer(s.midi); vol.gain.value = .9;
+  src.connect(vol); vol.connect(out.input); src.start();
+  for (let i = 0; i < 45; i++){
+    const a = Math.random()*7, v = 1 + Math.random()*6;
+    sparks.push({x:at.x, y:at.y, vx:Math.cos(a)*v, vy:Math.sin(a)*v - 2, life:1});
+  }
+}
+
+function noteFor(len){
+  const t = Math.min(1, Math.max(0, (len-60) / (H*.55 - 60)));
+  return NOTES[Math.round((1-t) * (NOTES.length-1))];
+}
+
+// where segment p→q crosses segment a→b, or null
+function cross(p,q,a,b){
+  const rx=q.x-p.x, ry=q.y-p.y, sx=b.x-a.x, sy=b.y-a.y, den=rx*sy-ry*sx;
+  if (!den) return null;
+  const t=((a.x-p.x)*sy-(a.y-p.y)*sx)/den, u=((a.x-p.x)*ry-(a.y-p.y)*rx)/den;
+  return t>=0 && t<=1 && u>=0 && u<=1 ? {x:p.x+t*rx, y:p.y+t*ry} : null;
+}
+
+function track(result){
+  const vw = video.videoWidth, vh = video.videoHeight, k = Math.max(W/vw, H/vh);
+  const free = [...hands];
+  hands = result.landmarks.map(lm => {
+    let pts = lm.map(p => ({x: W - ((W-vw*k)/2 + p.x*vw*k), y: (H-vh*k)/2 + p.y*vh*k}));
+    let old = null;
+    for (const h of free) if (dist(h.pts[0], pts[0]) < 160 && (!old || dist(h.pts[0],pts[0]) < dist(old.pts[0],pts[0]))) old = h;
+    if (old){
+      free.splice(free.indexOf(old), 1);
+      pts = pts.map((p,i) => ({x: old.pts[i].x + (p.x-old.pts[i].x)*.65, y: old.pts[i].y + (p.y-old.pts[i].y)*.65}));
+    }
+    const ratio = dist(pts[4], pts[8]) / dist(pts[0], pts[9]);
+    const pinch = old && old.pinch ? ratio < .5 : ratio < .3;
+    const mid = {x:(pts[4].x+pts[8].x)/2, y:(pts[4].y+pts[8].y)/2};
+    if (old && !pinch && !draft) for (const tip of [8,12]) for (const s of strings){
+      const at = cross(old.pts[tip], pts[tip], s.a, s.b);
+      if (at) pluck(s, at);
+    }
+    return {pts, pinch, mid};
+  });
+
+  const p = hands.filter(h => h.pinch);
+  if (p.length === 2){
+    if (draft || dist(p[0].mid, p[1].mid) < 90) draft = {a:p[0].mid, b:p[1].mid, seen:performance.now()};
+  } else if (draft && (hands.length === 2 || performance.now() - draft.seen > 250)){
+    const len = dist(draft.a, draft.b);
+    if (len > 60){
+      const [name, midi] = noteFor(len);
+      const s = {a:draft.a, b:draft.b, name, midi, amp:0, hit:0};
+      strings.push(s);
+      if (strings.length > 12) strings.shift();
+      pluck(s, {x:(s.a.x+s.b.x)/2, y:(s.a.y+s.b.y)/2});
+    }
+    draft = null;
+  }
+}
+
+function line(a, b, amp, name){
+  const len = dist(a,b) || 1, nx = -(b.y-a.y)/len, ny = (b.x-a.x)/len;
+  const wob = Math.sin(performance.now()/14) * amp;
+  g.beginPath(); g.moveTo(a.x,a.y);
+  g.quadraticCurveTo((a.x+b.x)/2 + nx*wob*2, (a.y+b.y)/2 + ny*wob*2, b.x, b.y);
+  g.lineWidth = 1.5; g.strokeStyle = '#fff'; g.shadowColor = amp > 1 ? '#ffb45e' : '#fff';
+  g.shadowBlur = 6 + amp; g.stroke(); g.shadowBlur = 0;
+  for (const e of [a,b]){ g.beginPath(); g.arc(e.x,e.y,2.5,0,7); g.fillStyle='#fff'; g.fill(); }
+  const top = a.y < b.y ? a : b;
+  g.font = '12px -apple-system,sans-serif'; g.textAlign = 'center'; g.fillText(name, top.x, top.y-10);
+}
+
+function draw(){
+  g.clearRect(0,0,W,H);
+  for (const h of hands){
+    g.strokeStyle = '#ffffff55'; g.lineWidth = 1;
+    for (const chain of BONES){
+      g.beginPath();
+      chain.forEach((i,j) => g[j ? 'lineTo' : 'moveTo'](h.pts[i].x, h.pts[i].y));
+      g.stroke();
+    }
+    g.fillStyle = '#fff';
+    for (const p of h.pts){ g.beginPath(); g.arc(p.x,p.y,2,0,7); g.fill(); }
+    g.strokeStyle = '#fff';
+    g.beginPath(); g.arc(h.mid.x, h.mid.y, h.pinch ? 6 : 11, 0, 7); g.stroke();
+  }
+  for (const s of strings){ line(s.a, s.b, s.amp, s.name); s.amp *= .93; }
+  if (draft) line(draft.a, draft.b, 0, noteFor(dist(draft.a,draft.b))[0]);
+  sparks = sparks.filter(p => p.life > 0);
+  for (const p of sparks){
+    g.strokeStyle = `rgba(255,${180 + 75*p.life|0},${90 + 150*p.life|0},${p.life})`;
+    g.beginPath(); g.moveTo(p.x,p.y); g.lineTo(p.x-p.vx*2, p.y-p.vy*2); g.stroke();
+    p.x += p.vx; p.y += p.vy; p.vy += .25; p.life -= .028;
+  }
+}
+
+function loop(){
+  if (video.readyState >= 2 && video.currentTime !== lastT){
+    lastT = video.currentTime;
+    track(detector.detectForVideo(video, performance.now()));
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+$('go').onclick = async () => {
+  const msg = $('msg');
+  $('go').disabled = true;
+  try {
+    initAudio();
+    msg.textContent = 'Allow the camera, then wait while hand tracking loads.';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({audio:false,
+      video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}});
+    await video.play();
+    const {HandLandmarker, FilesetResolver} = await import(CDN + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(CDN + '/wasm');
+    const make = delegate => HandLandmarker.createFromOptions(files,
+      {baseOptions:{modelAssetPath:MODEL, delegate}, runningMode:'VIDEO', numHands:2});
+    detector = await make('GPU').catch(() => make('CPU'));
+    $('start').style.display = 'none'; $('bar').style.display = 'flex';
+    loop();
+  } catch (e) {
+    $('go').disabled = false;
+    msg.textContent = 'Could not start. Open this page in Safari from an https link, allow the camera, and check your connection. (' + e.message + ')';
+  }
+};
+$('undo').onclick = () => strings.pop();
+$('clear').onclick = () => strings = [];
+document.addEventListener('visibilitychange', () => { if (!document.hidden && ac){ ac.resume(); video.play(); } });
+</script>
+</body>
+</html>
